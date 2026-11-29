@@ -671,6 +671,35 @@ function FrictionProvider({ children }: { children: React.ReactNode }) {
     });
     showToast('Report separated into a standalone issue.');
   };
+  const deleteIssue = async (issueId: string) => {
+    const target = data.issues.find((i: any) => i.id === issueId);
+    if (!target || target.reporterId !== currentUser.id || currentUser.role !== 'student') {
+      showToast('You can only delete your own student reports.', 'error');
+      return false;
+    }
+    if (!['Pending Review', 'Needs Clarification', 'Published'].includes(target.status)) {
+      showToast('Reports that are in progress, resolved, flagged, or rejected cannot be deleted.', 'error');
+      return false;
+    }
+    if (authUser) {
+      const ok = await runRemote(remoteStore.deleteOwnIssue(issueId), 'Report deleted.');
+      if (ok && selectedIssueId === issueId) setSelectedIssueId(null);
+      return ok;
+    }
+    setData((prev: any) => ({
+      ...prev,
+      issues: prev.issues
+        .filter((i: any) => i.id !== issueId)
+        .map((i: any) =>
+          i.parentCanonicalId === issueId ? { ...i, parentCanonicalId: null, linkType: null } : i
+        ),
+      flags: prev.flags.filter((f: any) => f.issueId !== issueId),
+      notifications: prev.notifications.filter((n: any) => n.issueId !== issueId)
+    }));
+    if (selectedIssueId === issueId) setSelectedIssueId(null);
+    showToast('Report deleted.');
+    return true;
+  };
 
   const resolveFlag = (flagId: string, resolutionStatus: string) => {
     if (authUser) {
@@ -768,6 +797,7 @@ function FrictionProvider({ children }: { children: React.ReactNode }) {
         flagIssue,
         moderateIssue,
         unlinkIssue,
+        deleteIssue,
         resolveFlag,
         markNotificationRead,
         markAllNotificationsRead,
@@ -1685,12 +1715,14 @@ function MyReportsView() {
     currentUser,
     setSelectedIssueId,
     submitClarificationResponse,
+    deleteIssue,
     navigateToReportWithBuilding
   } = useFriction();
 
   const [statusFilter, setStatusFilter] = useState('ALL');
   const [search, setSearch] = useState('');
   const [clarifyDrafts, setClarifyDrafts] = useState<Record<string, string>>({});
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   const myReports = useMemo(() => {
     return data.issues
@@ -1867,16 +1899,49 @@ function MyReportsView() {
                   </div>
                 )}
 
-                <div className="pt-2 border-t border-slate-200 flex items-center justify-between text-xs">
+                <div className="pt-2 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
                   <span className="text-slate-600 tabular-nums">
                     {metrics.V} student confirmations · {metrics.R} {metrics.R === 1 ? 'report' : 'reports'}
                   </span>
+                  <div className="flex flex-wrap items-center gap-3">
+                    {['Pending Review', 'Needs Clarification', 'Published'].includes(issue.status) &&
+                      (confirmDeleteId === issue.id ? (
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await deleteIssue(issue.id);
+                              setConfirmDeleteId(null);
+                            }}
+                            className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-semibold cursor-pointer"
+                          >
+                            Confirm Delete
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteId(null)}
+                            className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-medium cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteId(issue.id)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-rose-700 hover:bg-rose-50 border border-rose-200 font-medium transition cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          Delete
+                        </button>
+                      ))}
                   <button
                     onClick={() => setSelectedIssueId(issue.id)}
                     className="text-brand-teal-dark hover:text-brand-navy font-semibold flex items-center gap-1 cursor-pointer"
                   >
                     Full Timeline &amp; Details <ChevronRight className="w-3.5 h-3.5" />
                   </button>
+                  </div>
                 </div>
               </div>
             );
@@ -1900,13 +1965,21 @@ function IssueDetailsModal() {
     confirmIssue,
     flagIssue,
     moderateIssue,
-    unlinkIssue
+    unlinkIssue,
+    deleteIssue
   } = useFriction();
 
   const [flagOpen, setFlagOpen] = useState(false);
   const [flagReason, setFlagReason] = useState('Duplicate of an existing issue');
   const [flagDetails, setFlagDetails] = useState('');
   const [adminQuickNote, setAdminQuickNote] = useState('');
+  const [confirmDelete, setConfirmDelete] = useState(false);
+
+  useEffect(() => {
+    setConfirmDelete(false);
+    setFlagOpen(false);
+  }, [selectedIssueId]);
+
 
   if (!selectedIssueId) return null;
 
@@ -2066,14 +2139,50 @@ function IssueDetailsModal() {
                   </>
                 )}
               </button>
+              <div className="flex flex-wrap items-center gap-2">
+                {issue.reporterId === currentUser.id &&
+                  ['Pending Review', 'Needs Clarification', 'Published'].includes(issue.status) &&
+                  (confirmDelete ? (
+                    <div className="inline-flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await deleteIssue(issue.id);
+                          setConfirmDelete(false);
+                        }}
+                        className="px-3 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold transition cursor-pointer"
+                      >
+                        Confirm Delete
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDelete(false)}
+                        className="px-3 py-2 rounded-xl bg-white hover:bg-slate-100 text-slate-700 border border-slate-200 text-xs font-medium transition cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDelete(true)}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white hover:bg-rose-50 text-rose-700 border border-rose-200 text-xs font-medium transition cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      Delete Report
+                    </button>
+                  ))}
 
-              <button
-                onClick={() => setFlagOpen((v) => !v)}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white hover:bg-rose-50 text-slate-700 hover:text-rose-700 border border-slate-200 text-xs font-medium transition cursor-pointer"
-              >
-                <Flag className="w-3.5 h-3.5" />
-                Flag Issue
-              </button>
+                {issue.reporterId !== currentUser.id && (
+                  <button
+                    onClick={() => setFlagOpen((v) => !v)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white hover:bg-rose-50 text-slate-700 hover:text-rose-700 border border-slate-200 text-xs font-medium transition cursor-pointer"
+                  >
+                    <Flag className="w-3.5 h-3.5" />
+                    Flag Issue
+                  </button>
+                )}
+              </div>
             </div>
           )}
 
