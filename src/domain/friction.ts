@@ -845,11 +845,13 @@ export const frictionService = {
     linkedChildren.forEach((child) => {
       (child.confirmedByUserIds || []).forEach((uid: string) => uniqueConfirmers.add(uid));
     });
-    const reporterIds = new Set<string>([
+    // Exclude only reporters already counted inside R (canonical + independent children);
+    // distinct students whose submissions merged as true_duplicate count once in V.
+    const countedInR  = new Set<string>([
       canonicalIssue.reporterId,
-      ...linkedChildren.map((child) => child.reporterId)
+      ...independentChildren.map((child) => child.reporterId)
     ]);
-    const V = Array.from(uniqueConfirmers).filter((uid) => !reporterIds.has(uid)).length;
+    const V = Array.from(uniqueConfirmers).filter((uid) => !countedInR.has(uid)).length;
     const S = Number(canonicalIssue.severity) || 1;
 
     const rawScore = (R + 0.5 * V) * S;
