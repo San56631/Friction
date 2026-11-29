@@ -1330,6 +1330,7 @@ function ReportIssueView() {
 
   if (submittedResult?.issue) {
     const submittedIssue = submittedResult.issue;
+    const mergedTarget = submittedResult.autoGroupedWith;
     return (
       <div className="max-w-2xl mx-auto bg-white border border-brand-teal/40 rounded-2xl p-6 sm:p-8 text-center space-y-5">
         <div className="w-14 h-14 rounded-2xl bg-brand-teal-soft border border-teal-200 flex items-center justify-center mx-auto">
@@ -1337,12 +1338,14 @@ function ReportIssueView() {
         </div>
         <div className="space-y-1.5">
           <div className="text-xs font-mono font-semibold text-brand-teal-dark">
-            Reference ID: {submittedIssue.refId}
+            {mergedTarget ? `Merged into ${mergedTarget.refId} (via ${submittedIssue.refId})` : `Reference ID: ${submittedIssue.refId}`}
           </div>
-          <h2 className="text-2xl font-bold text-brand-navy">Report Logged Successfully</h2>
+          <h2 className="text-2xl font-bold text-brand-navy">
+            {mergedTarget ? 'Report Merged Into Existing Issue' : 'Report Logged Successfully'}
+          </h2>
           <p className="text-sm text-slate-600 max-w-md mx-auto">
-            {submittedResult.autoGroupedWith
-              ? `Your report was automatically grouped with an active ${submittedResult.autoGroupedWith.refId} thread so student impact stays unified.`
+            {mergedTarget
+              ? `Your report matched ${mergedTarget.refId} and was automatically merged into that thread so your confirmation counts without creating duplicate clutter.`
               : submittedIssue.status === 'Published'
               ? 'Your report passed integrity checks and is live on the campus map for peer confirmation.'
               : `Your report is queued for administrator verification. ${submittedIssue.statusReason || ''}`}
@@ -1374,12 +1377,12 @@ function ReportIssueView() {
         <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
           <button
             onClick={() => {
-              setSelectedIssueId(submittedIssue.id);
+              setSelectedIssueId(mergedTarget ? mergedTarget.id : submittedIssue.id);
               setSubmittedResult(null);
             }}
             className="px-4 py-2.5 rounded-xl bg-brand-navy hover:bg-brand-navy-dark text-white font-semibold text-xs transition cursor-pointer"
           >
-            Open Issue Details
+            {mergedTarget ? `Open Main Thread (${mergedTarget.refId})` : 'Open Issue Details'}
           </button>
           <button
             onClick={() => {
