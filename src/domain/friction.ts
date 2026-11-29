@@ -792,9 +792,12 @@ export const frictionService = {
     candidate: { title: string; description: string; category: string; buildingId: string; floorRoom?: string },
     allIssues: any[]
   ) {
+    const candidateTitleTokens = tokenizeText(candidate.title);
+    const candidateTitleTrigrams = buildTrigrams(candidate.title);
     const candidateTokens = tokenizeText(`${candidate.title} ${candidate.description} ${candidate.floorRoom || ''}`);
     const candidateTrigrams = buildTrigrams(`${candidate.title} ${candidate.description}`);
-    const candidateRoom = (candidate.floorRoom || '').toLowerCase().trim();
+    const normalizeRoom = (val?: string) => (val || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+    const candidateRoom = normalizeRoom(candidate.floorRoom);
 
     let bestMatch: { canonical: any; linkType: 'true_duplicate' | 'independent'; score: number } | null = null;
 
@@ -802,21 +805,35 @@ export const frictionService = {
       (iss) =>
         !iss.parentCanonicalId &&
         iss.buildingId === candidate.buildingId &&
-        iss.category === candidate.category &&
         ['Published', 'In Progress', 'Pending Review'].includes(iss.status)
     );
 
     for (const existing of pool) {
+      const existingTitleTokens = tokenizeText(existing.title);
+      const existingTitleTrigrams = buildTrigrams(existing.title);
       const existingTokens = tokenizeText(`${existing.title} ${existing.description} ${existing.floorRoom || ''}`);
       const existingTrigrams = buildTrigrams(`${existing.title} ${existing.description}`);
+
+      const titleTokenSim = jaccardSimilarity(candidateTitleTokens, existingTitleTokens);
+      const titleTriSim = jaccardSimilarity(candidateTitleTrigrams, existingTitleTrigrams);
+      const titleScore = titleTokenSim * 0.65 + titleTriSim * 0.35;
+
       const tokenSim = jaccardSimilarity(candidateTokens, existingTokens);
       const triSim = jaccardSimilarity(candidateTrigrams, existingTrigrams);
-      const sameRoom =
-        candidateRoom.length >= 3 &&
-        (existing.floorRoom || '').toLowerCase().includes(candidateRoom);
+      const fullScore = tokenSim * 0.6 + triSim * 0.4;
 
-      const combinedScore = tokenSim * 0.6 + triSim * 0.4 + (sameRoom ? 0.14 : 0);
-      if (combinedScore >= 0.28 && (!bestMatch || combinedScore > bestMatch.score)) {
+      const textSim = Math.max(titleScore, fullScore);
+      if (textSim < 0.18) continue;
+
+      const existingRoom = normalizeRoom(existing.floorRoom);
+      const sameRoom =
+        candidateRoom.length >= 2 &&
+        existingRoom.length >= 2 &&
+        (existingRoom.includes(candidateRoom) || candidateRoom.includes(existingRoom));
+      const sameCat = existing.category === candidate.category;
+
+      const combinedScore = textSim + (sameCat ? 0.1 : 0) + (sameRoom ? 0.18 : 0);
+      if (combinedScore >= 0.34 && (!bestMatch || combinedScore > bestMatch.score)) {
         bestMatch = {
           canonical: existing,
           linkType: combinedScore >= 0.56 ? 'true_duplicate' : 'independent',
@@ -847,7 +864,7 @@ export const frictionService = {
     });
     // Exclude only reporters already counted inside R (canonical + independent children);
     // distinct students whose submissions merged as true_duplicate count once in V.
-    const countedInR  = new Set<string>([
+    const countedInR = new Set<string>([
       canonicalIssue.reporterId,
       ...independentChildren.map((child) => child.reporterId)
     ]);

@@ -117,8 +117,8 @@ export const resolveFlag = (flagId, status) =>
 export const markRead = (ids) => supabase.from('notifications').update({ read: true }).in('id', ids);
 export const respondToClarification = (issueId, text) =>
   supabase.rpc('respond_to_clarification', { p_issue: issueId, p_text: text });
-export const findSimilar = (buildingId, category, text) =>
-  supabase.rpc('find_similar_issues', { p_building: buildingId, p_category: category, p_text: text });
+export const findSimilar = (buildingId, category, text, floorRoom = '') =>
+  supabase.rpc('find_similar_issues', { p_building: buildingId, p_category: category, p_text: text, p_floor_room: floorRoom });
 
 export async function loadBuildingCoords() {
   const { data } = await supabase.from('buildings').select('id,latitude,longitude').not('latitude', 'is', null);

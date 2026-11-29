@@ -139,7 +139,7 @@ create table if not exists public.notifications (
 
 -- ---------- server-side integrity rules ----------
 create or replace function public.issues_before_insert() returns trigger
-language plpgsql security definer set search_path = public as $$
+language plpgsql security definer set search_path = public, extensions as $$
 declare prof public.profiles; daily_limit int; recent_count int; auto_publish int;
         blocked_pattern text; combined_text text; hold_reasons text[] := '{}';
         matched_parent uuid; matched_sim real;
@@ -157,43 +157,106 @@ begin
   end if;
   new.reporter_name := coalesce(prof.full_name, prof.email);
 
-  -- integrity checks: any hit holds the report for administrator review instead of publishing it
+  -- 1. Check for existing active/pending matching issue in the same building first
   combined_text := new.title || ' ' || new.description;
-  if coalesce(prof.abuse_strikes, 0) > 0 then hold_reasons := hold_reasons || 'this account has a recorded strike'; end if;
-  if combined_text ~* '(https?://|www\.)' then hold_reasons := hold_reasons || 'it contains a link'; end if;
+  with candidates as (
+    select
+      i.id,
+      i.status,
+      i.reporter_id,
+      i.created_at,
+      i.ref_number,
+      greatest(
+        similarity(lower(i.title), lower(new.title)),
+        similarity(lower(i.title || ' ' || i.description), lower(combined_text)),
+        word_similarity(lower(new.title), lower(i.title)) * 0.85,
+        word_similarity(lower(i.title), lower(new.title)) * 0.85
+      ) as text_sim,
+      (i.category = new.category) as same_cat,
+      (
+        char_length(regexp_replace(lower(coalesce(i.floor_room, '')), '[^a-z0-9]', '', 'g')) >= 2
+        and char_length(regexp_replace(lower(coalesce(new.floor_room, '')), '[^a-z0-9]', '', 'g')) >= 2
+        and (
+          regexp_replace(lower(coalesce(i.floor_room, '')), '[^a-z0-9]', '', 'g') like '%' || regexp_replace(lower(coalesce(new.floor_room, '')), '[^a-z0-9]', '', 'g') || '%'
+          or regexp_replace(lower(coalesce(new.floor_room, '')), '[^a-z0-9]', '', 'g') like '%' || regexp_replace(lower(coalesce(i.floor_room, '')), '[^a-z0-9]', '', 'g') || '%'
+        )
+      ) as same_room
+    from public.issues i
+    where i.building_id = new.building_id
+      and i.parent_id is null
+      and i.status in ('Published', 'In Progress', 'Pending Review', 'Needs Clarification')
+  ),
+  scored as (
+    select
+      id,
+      status,
+      reporter_id,
+      created_at,
+      ref_number,
+      text_sim
+        + case when text_sim >= 0.18 and same_cat then 0.10 else 0 end
+        + case when text_sim >= 0.18 and same_room then 0.18 else 0 end as match_score
+    from candidates
+    where text_sim >= 0.18
+  )
+  select s.id, s.match_score
+    into matched_parent, matched_sim
+    from scored s
+    where s.match_score >= 0.34
+    order by
+      case when s.status in ('Published', 'In Progress') then 0 else 1 end,
+      s.match_score desc
+    limit 1;
+
+  -- Block same-student duplicate spam if they already reported or confirmed a matching open/pending issue
+  if matched_parent is not null and matched_sim >= 0.58 and (
+    exists (select 1 from public.issues p where p.id = matched_parent and p.reporter_id = new.reporter_id)
+    or exists (select 1 from public.confirmations c where c.issue_id = matched_parent and c.user_id = new.reporter_id)
+    or exists (select 1 from public.issues ch where ch.parent_id = matched_parent and ch.reporter_id = new.reporter_id)
+  ) then
+    raise exception 'DUPLICATE_REPORT: A matching issue (%) is already open or under review in this building and you have already reported or confirmed it.',
+      (select 'FRC-' || extract(year from created_at)::int || '-' || ref_number from public.issues where id = matched_parent);
+  end if;
+
+  -- Also block exact same title/description re-submission by the same user for an open/pending report
+  if exists (
+    select 1 from public.issues i
+    where i.reporter_id = new.reporter_id
+      and i.status in ('Published', 'In Progress', 'Pending Review', 'Needs Clarification')
+      and (lower(trim(i.title)) = lower(trim(new.title)) or lower(trim(i.description)) = lower(trim(new.description)))
+  ) then
+    raise exception 'DUPLICATE_REPORT: You have already submitted this exact report and it is still active or under review.';
+  end if;
+
+  -- 2. Integrity checks: any hit holds the report for administrator review instead of publishing it
+  if coalesce(prof.abuse_strikes, 0) > 0 then hold_reasons := array_append(hold_reasons, 'this account has a recorded strike'); end if;
+  if combined_text ~* '(https?://|www\.)' then hold_reasons := array_append(hold_reasons, 'it contains a link'); end if;
   select string_agg(regexp_replace(trim(t.word), '[^[:alnum:]]', '', 'g'), '|') into blocked_pattern
     from unnest(string_to_array(coalesce((select text_value from public.app_settings where key = 'blocked_words'), ''), ',')) as t(word)
     where regexp_replace(trim(t.word), '[^[:alnum:]]', '', 'g') <> '';
   if blocked_pattern is not null and combined_text ~* ('\m(' || blocked_pattern || ')\M') then
-    hold_reasons := hold_reasons || 'it contains blocked language';
+    hold_reasons := array_append(hold_reasons, 'it contains blocked language');
   end if;
   if combined_text ~ '(.)\1{5,}'
      or char_length(regexp_replace(combined_text, '[^[:alpha:]]', '', 'g')) < 0.5 * char_length(combined_text) then
-    hold_reasons := hold_reasons || 'the text looks like gibberish';
+    hold_reasons := array_append(hold_reasons, 'the text looks like gibberish');
   end if;
-  if exists (select 1 from public.issues where reporter_id = new.reporter_id and created_at > now() - interval '24 hours'
+  -- Only hold for admin review if repeating a recently Rejected report within 24 hours
+  if exists (select 1 from public.issues where reporter_id = new.reporter_id and status = 'Rejected' and created_at > now() - interval '24 hours'
              and (lower(trim(title)) = lower(trim(new.title)) or lower(trim(description)) = lower(trim(new.description)))) then
-    hold_reasons := hold_reasons || 'it repeats a recent report';
+    hold_reasons := array_append(hold_reasons, 'it repeats a recently rejected report');
   end if;
 
   select int_value into auto_publish from public.app_settings where key = 'auto_publish';
   new.parent_id := null; new.link_type := null;
   if coalesce(auto_publish, 1) = 1 and cardinality(hold_reasons) = 0 then
     new.status := 'Published'; new.status_reason := null;
-    -- automatic backend duplicate & independent grouping via trigram similarity
-    select i.id, similarity(i.title || ' ' || i.description, combined_text)
-      into matched_parent, matched_sim
-      from public.issues i
-      where i.building_id = new.building_id
-        and i.category = new.category
-        and i.parent_id is null
-        and i.status in ('Published', 'In Progress')
-        and similarity(i.title || ' ' || i.description, combined_text) >= 0.35
-      order by 2 desc
-      limit 1;
-    if matched_parent is not null then
+    -- Only auto-group under already-published/in-progress canonical issues
+    if matched_parent is not null and exists (
+      select 1 from public.issues p where p.id = matched_parent and p.status in ('Published', 'In Progress')
+    ) then
       new.parent_id := matched_parent;
-      new.link_type := case when matched_sim >= 0.62 then 'true_duplicate' else 'independent' end;
+      new.link_type := case when matched_sim >= 0.58 then 'true_duplicate' else 'independent' end;
     end if;
   else
     new.status := 'Pending Review';
@@ -217,8 +280,19 @@ begin
     values (new.id, 'Auto-Grouping Engine', 'Automatically grouped as ' || replace(new.link_type, '_', ' ') || ' under ' || coalesce(parent_ref, 'canonical issue'));
     insert into public.audit_log (issue_id, actor_name, action)
     values (new.parent_id, 'Auto-Grouping Engine', 'Automatically linked ' || ref || ' as ' || replace(new.link_type, '_', ' '));
+    -- Automatically record a peer confirmation on the canonical issue when a true duplicate is merged
+    if new.link_type = 'true_duplicate' then
+      insert into public.confirmations (issue_id, user_id)
+      select new.parent_id, new.reporter_id
+      from public.issues p
+      where p.id = new.parent_id and p.reporter_id <> new.reporter_id
+      on conflict do nothing;
+    end if;
   end if;
-  if new.status = 'Published' then
+  if new.parent_id is not null then
+    insert into public.notifications (user_id, issue_id, title, message, type)
+    values (new.reporter_id, new.parent_id, 'Report automatically merged', 'Your report ' || ref || ' matched ' || coalesce(parent_ref, 'an open issue') || ' and was automatically grouped so confirmations stay unified.', 'approved');
+  elsif new.status = 'Published' then
     insert into public.audit_log (issue_id, actor_name, action) values (new.id, 'System', 'Auto-published after passing integrity checks');
     insert into public.notifications (user_id, issue_id, title, message, type)
     values (new.reporter_id, new.id, 'Report published', 'Your report ' || ref || ' passed the checks and is live on the campus map.', 'approved');
@@ -330,17 +404,52 @@ begin
     coalesce(p_note, 'Confirmed misuse of the reporting system.'), 'rejected');
 end $$;
 
-create or replace function public.find_similar_issues(p_building text, p_category text, p_text text)
+drop function if exists public.find_similar_issues(text, text, text);
+create or replace function public.find_similar_issues(p_building text, p_category text, p_text text, p_floor_room text default '')
 returns table (id uuid, ref_number bigint, title text, description text, status text, similarity real, confirmations bigint)
 language sql stable security invoker set search_path = public, extensions as $$
-  select i.id, i.ref_number, i.title, i.description, i.status,
-         similarity(i.title || ' ' || i.description, p_text),
-         (select count(*) from public.confirmations c where c.issue_id = i.id)
-  from public.issues i
-  where i.building_id = p_building and i.category = p_category and i.parent_id is null
-    and i.status in ('Published','In Progress')
-    and similarity(i.title || ' ' || i.description, p_text) > 0.1
-  order by 6 desc limit 3 $$;
+  with candidates as (
+    select
+      i.id,
+      i.ref_number,
+      i.title,
+      i.description,
+      i.status,
+      greatest(
+        similarity(lower(i.title), lower(p_text)),
+        similarity(lower(i.title || ' ' || i.description), lower(p_text)),
+        word_similarity(lower(p_text), lower(i.title)) * 0.85,
+        word_similarity(lower(i.title), lower(p_text)) * 0.85
+      ) as text_sim,
+      (i.category = p_category) as same_cat,
+      (
+        char_length(regexp_replace(lower(coalesce(i.floor_room, '')), '[^a-z0-9]', '', 'g')) >= 2
+        and char_length(regexp_replace(lower(coalesce(p_floor_room, '')), '[^a-z0-9]', '', 'g')) >= 2
+        and (
+          regexp_replace(lower(coalesce(i.floor_room, '')), '[^a-z0-9]', '', 'g') like '%' || regexp_replace(lower(coalesce(p_floor_room, '')), '[^a-z0-9]', '', 'g') || '%'
+          or regexp_replace(lower(coalesce(p_floor_room, '')), '[^a-z0-9]', '', 'g') like '%' || regexp_replace(lower(coalesce(i.floor_room, '')), '[^a-z0-9]', '', 'g') || '%'
+        )
+      ) as same_room,
+      (select count(*) from public.confirmations c where c.issue_id = i.id) as confirmations
+    from public.issues i
+    where i.building_id = p_building
+      and i.parent_id is null
+      and i.status in ('Published', 'In Progress')
+  )
+  select
+    c.id,
+    c.ref_number,
+    c.title,
+    c.description,
+    c.status,
+    (c.text_sim
+      + case when c.text_sim >= 0.16 and c.same_cat then 0.10 else 0 end
+      + case when c.text_sim >= 0.16 and c.same_room then 0.18 else 0 end)::real as similarity,
+    c.confirmations
+  from candidates c
+  where c.text_sim >= 0.16
+  order by 6 desc
+  limit 3 $$;
 
 create or replace function public.lift_restriction(p_user uuid) returns void
 language plpgsql security definer set search_path = public as $$
@@ -374,12 +483,19 @@ alter table public.notifications enable row level security;
 drop policy if exists "issues read" on public.issues;
 drop policy if exists "issues student insert" on public.issues;
 drop policy if exists "issues admin update" on public.issues;
+drop policy if exists "issues student delete own" on public.issues;
 create policy "issues read" on public.issues for select to authenticated
   using (status in ('Published','In Progress','Resolved') or reporter_id = auth.uid() or public.is_admin());
 create policy "issues student insert" on public.issues for insert to authenticated
   with check (reporter_id = auth.uid() and not public.is_admin());
 create policy "issues admin update" on public.issues for update to authenticated
   using (public.is_admin()) with check (public.is_admin());
+create policy "issues student delete own" on public.issues for delete to authenticated
+  using (
+    reporter_id = auth.uid()
+    and not public.is_admin()
+    and status in ('Pending Review', 'Needs Clarification', 'Published')
+  );
 
 drop policy if exists "confirmations read" on public.confirmations;
 drop policy if exists "confirmations insert" on public.confirmations;
@@ -424,7 +540,8 @@ create policy "upload own photos" on storage.objects for insert to authenticated
 grant usage on schema public to anon, authenticated;
 grant select on public.profiles, public.buildings, public.app_settings, public.confirmations,
                 public.audit_log, public.admin_notes to authenticated;
-grant select, insert, update on public.issues, public.flags, public.notifications to authenticated;
+grant select, insert, update on public.flags, public.notifications to authenticated;
+grant select, insert, update, delete on public.issues to authenticated;
 grant insert on public.confirmations, public.admin_notes to authenticated;
 grant update on public.buildings, public.app_settings to authenticated;
 grant execute on all functions in schema public to authenticated;

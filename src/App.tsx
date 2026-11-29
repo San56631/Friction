@@ -31,6 +31,7 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   ThumbsUp,
+  Trash2,
   Unlink,
   UserCheck,
   X
@@ -304,8 +305,12 @@ function FrictionProvider({ children }: { children: React.ReactNode }) {
         currentUser.id
       );
       if (error) return { ok: false, error: remoteStore.friendlyError(error) };
+      const mapped = remoteStore.mapIssueRow(row);
+      const autoGroupedWith = row.parent_id
+        ? data.issues.find((i: any) => i.id === row.parent_id) || { id: row.parent_id, refId: 'existing campus issue' }
+        : null;
       await refresh();
-      return { ok: true, issue: remoteStore.mapIssueRow(row) };
+      return { ok: true, issue: mapped, autoGroupedWith };
     }
 
     const quota = frictionService.getUserDailySubmissionStats(currentUser.id, data.issues);
@@ -332,6 +337,20 @@ function FrictionProvider({ children }: { children: React.ReactNode }) {
       },
       data.issues
     );
+
+    if (autoGroup?.linkType === 'true_duplicate') {
+      const metrics = frictionService.computeIssueMetrics(autoGroup.canonical, data.issues);
+      const alreadyInvolved =
+        autoGroup.canonical.reporterId === currentUser.id ||
+        metrics.linkedChildren.some((c: any) => c.reporterId === currentUser.id) ||
+        metrics.uniqueConfirmers.includes(currentUser.id);
+      if (alreadyInvolved) {
+        return {
+          ok: false,
+          error: `A matching issue (${autoGroup.canonical.refId}) is already open in this building and you have already reported or confirmed it.`
+        };
+      }
+    }
 
     const historyEntries = [
       {
@@ -671,6 +690,7 @@ function FrictionProvider({ children }: { children: React.ReactNode }) {
     });
     showToast('Report separated into a standalone issue.');
   };
+
   const deleteIssue = async (issueId: string) => {
     const target = data.issues.find((i: any) => i.id === issueId);
     if (!target || target.reporterId !== currentUser.id || currentUser.role !== 'student') {
@@ -1264,13 +1284,13 @@ function ReportIssueView() {
   // Live similarity hint (local or remote)
   useEffect(() => {
     const searchText = `${title} ${description}`.trim();
-    if (searchText.length < 12) {
+    if (searchText.length < 6) {
       setSimilarIssues([]);
       return;
     }
     const debounceTimer = setTimeout(async () => {
       if (authUser) {
-        const { data: matches } = await remoteStore.findSimilar(buildingId, category, searchText);
+        const { data: matches } = await remoteStore.findSimilar(buildingId, category, searchText, floorRoom);
         setSimilarIssues(matches || []);
       } else {
         const candidate = frictionService.findAutoGroupCandidate(
@@ -1285,6 +1305,7 @@ function ReportIssueView() {
               ref_number: candidate.canonical.refId.replace('FRC-2026-', ''),
               title: candidate.canonical.title,
               status: candidate.canonical.status,
+              similarity: candidate.score,
               confirmations: m.V
             }
           ]);
@@ -1658,31 +1679,52 @@ function ReportIssueView() {
             aria-label="Possible existing issues"
           >
             <div className="text-xs font-semibold text-brand-navy">
-              Similar active {similarIssues.length === 1 ? 'issue' : 'issues'} already open at this location
+              Similar active {similarIssues.length === 1 ? 'issue' : 'issues'} already open in this building
             </div>
-            {similarIssues.map((match) => (
-              <div
-                key={match.id}
-                className="p-3 rounded-lg bg-white border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
-              >
-                <div className="text-xs">
-                  <div className="font-semibold text-brand-navy">{match.title}</div>
-                  <div className="text-slate-600 mt-0.5">
-                    FRC-{match.ref_number} · {match.status} · {match.confirmations}{' '}
-                    {Number(match.confirmations) === 1 ? 'student has' : 'students have'} confirmed this
+            {similarIssues.map((match) => {
+              const existingMatch = data.issues.find((i: any) => i.id === match.id);
+              const isOwn = existingMatch?.reporterId === currentUser.id;
+              const alreadyConfirmed =
+                isOwn || (existingMatch?.confirmedByUserIds || []).includes(currentUser.id);
+              return (
+                <div
+                  key={match.id}
+                  className="p-3 rounded-lg bg-white border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                >
+                  <div className="text-xs">
+                    <div className="font-semibold text-brand-navy">{match.title}</div>
+                    <div className="text-slate-600 mt-0.5">
+                      FRC-{match.ref_number} · {match.status} · {match.confirmations}{' '}
+                      {Number(match.confirmations) === 1 ? 'student has' : 'students have'} confirmed this
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setSelectedIssueId(match.id)}
+                      className="px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-brand-navy text-xs font-medium cursor-pointer"
+                    >
+                      Inspect
+                    </button>
+                    {alreadyConfirmed ? (
+                      <span className="px-3 py-1.5 rounded-lg bg-brand-teal-soft text-brand-teal-dark border border-teal-200 text-xs font-semibold">
+                        {isOwn ? 'Already Reported' : 'Confirmed ✓'}
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => confirmIssue(match.id)}
+                        className="px-3 py-1.5 rounded-lg bg-brand-teal hover:bg-brand-teal-dark text-white text-xs font-semibold cursor-pointer"
+                      >
+                        I&apos;m experiencing this too
+                      </button>
+                    )}
                   </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => confirmIssue(match.id)}
-                  className="shrink-0 px-3 py-1.5 rounded-lg bg-brand-teal hover:bg-brand-teal-dark text-white text-xs font-semibold cursor-pointer"
-                >
-                  I&apos;m experiencing this too
-                </button>
-              </div>
-            ))}
+              );
+            })}
             <p className="text-[11px] text-slate-600">
-              If you still submit, our backend grouping engine will automatically associate related reports.
+              Confirming avoids duplicate clutter. Exact duplicates submitted by the same student are blocked, and matching reports from others merge automatically into the main thread.
             </p>
           </div>
         )}
@@ -1736,8 +1778,8 @@ function MyReportsView() {
         if (search.trim()) {
           const q = search.toLowerCase();
           return (
-            issue.title.toLowerCase().includes(q) ||
-            issue.refId.toLowerCase().includes(q) ||
+            (issue.title || '').toLowerCase().includes(q) ||
+            (issue.refId || '').toLowerCase().includes(q) ||
             getBuildingName(issue.buildingId).toLowerCase().includes(q)
           );
         }
@@ -1827,7 +1869,7 @@ function MyReportsView() {
                     <span className="font-mono text-brand-navy font-semibold">{issue.refId}</span>
                     <span aria-hidden="true">·</span>
                     <span>{formatRelativeTime(issue.createdAt)}</span>
-                    {issue.parentCanonicalId && (
+                    {issue.parentCanonicalId && metrics?.canonicalIssue && (
                       <>
                         <span aria-hidden="true">·</span>
                         <span className="text-brand-teal-dark font-medium">
@@ -1862,7 +1904,7 @@ function MyReportsView() {
                   </div>
                 )}
 
-                {issue.adminNotes.length > 0 && (
+                {Array.isArray(issue.adminNotes) && issue.adminNotes.length > 0 && (
                   <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900">
                     <div className="font-semibold text-amber-800 mb-0.5">
                       Latest Note from {issue.adminNotes[issue.adminNotes.length - 1].author}:
@@ -1935,12 +1977,12 @@ function MyReportsView() {
                           Delete
                         </button>
                       ))}
-                  <button
-                    onClick={() => setSelectedIssueId(issue.id)}
-                    className="text-brand-teal-dark hover:text-brand-navy font-semibold flex items-center gap-1 cursor-pointer"
-                  >
-                    Full Timeline &amp; Details <ChevronRight className="w-3.5 h-3.5" />
-                  </button>
+                    <button
+                      onClick={() => setSelectedIssueId(issue.id)}
+                      className="text-brand-teal-dark hover:text-brand-navy font-semibold flex items-center gap-1 cursor-pointer"
+                    >
+                      Full Timeline &amp; Details <ChevronRight className="w-3.5 h-3.5" />
+                    </button>
                   </div>
                 </div>
               </div>
@@ -1979,7 +2021,6 @@ function IssueDetailsModal() {
     setConfirmDelete(false);
     setFlagOpen(false);
   }, [selectedIssueId]);
-
 
   if (!selectedIssueId) return null;
 
@@ -2139,6 +2180,7 @@ function IssueDetailsModal() {
                   </>
                 )}
               </button>
+
               <div className="flex flex-wrap items-center gap-2">
                 {issue.reporterId === currentUser.id &&
                   ['Pending Review', 'Needs Clarification', 'Published'].includes(issue.status) &&
@@ -3748,25 +3790,27 @@ function FrictionAppShell() {
 
         {/* Main Content Viewport */}
         <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-6">
-          {activeTab === 'dashboard' && <StudentDashboard />}
-          {activeTab === 'map' && (
-            <CampusMapView
-              data={data}
-              currentUser={currentUser}
-              selectedBuildingId={selectedBuildingId}
-              setSelectedBuildingId={setSelectedBuildingId}
-              setSelectedIssueId={setSelectedIssueId}
-              confirmIssue={confirmIssue}
-              navigateToReportWithBuilding={navigateToReportWithBuilding}
-              buildingCoords={buildingCoords}
-              pinBuilding={pinBuilding}
-              navigateToReportWithSpot={navigateToReportWithSpot}
-            />
-          )}
-          {activeTab === 'report' && currentUser.role === 'student' && <ReportIssueView />}
-          {activeTab === 'my-reports' && <MyReportsView />}
-          {activeTab === 'profile' && <ProfileView />}
-          {activeTab.startsWith('admin-') && <AdminDashboard section={activeTab} />}
+          <TabErrorBoundary resetKey={activeTab}>
+            {activeTab === 'dashboard' && <StudentDashboard />}
+            {activeTab === 'map' && (
+              <CampusMapView
+                data={data}
+                currentUser={currentUser}
+                selectedBuildingId={selectedBuildingId}
+                setSelectedBuildingId={setSelectedBuildingId}
+                setSelectedIssueId={setSelectedIssueId}
+                confirmIssue={confirmIssue}
+                navigateToReportWithBuilding={navigateToReportWithBuilding}
+                buildingCoords={buildingCoords}
+                pinBuilding={pinBuilding}
+                navigateToReportWithSpot={navigateToReportWithSpot}
+              />
+            )}
+            {activeTab === 'report' && currentUser.role === 'student' && <ReportIssueView />}
+            {activeTab === 'my-reports' && <MyReportsView />}
+            {activeTab === 'profile' && <ProfileView />}
+            {activeTab.startsWith('admin-') && <AdminDashboard section={activeTab} />}
+          </TabErrorBoundary>
         </main>
 
         {/* Quiet Footer (AFS formula removed) */}
@@ -3805,6 +3849,41 @@ function FrictionAppShell() {
       )}
     </div>
   );
+}
+
+const BaseErrorComponent = React.Component as unknown as new (props: {
+  resetKey: string;
+  children: React.ReactNode;
+}) => {
+  props: { resetKey: string; children: React.ReactNode };
+  state: { error: Error | null };
+  setState: (next: { error: Error | null }) => void;
+};
+
+class TabErrorBoundary extends BaseErrorComponent {
+  constructor(props: { resetKey: string; children: React.ReactNode }) {
+    super(props);
+    this.state = { error: null };
+  }
+  static getDerivedStateFromError(error: Error) {
+    return { error };
+  }
+  componentDidUpdate(prevProps: { resetKey: string }) {
+    if (prevProps.resetKey !== this.props.resetKey && this.state.error) {
+      this.setState({ error: null });
+    }
+  }
+  render() {
+    if (this.state.error) {
+      return (
+        <div className="bg-white border border-rose-200 rounded-2xl p-6 space-y-2 text-xs">
+          <div className="font-bold text-rose-800 text-sm">Something failed to render in this view</div>
+          <p className="text-slate-600 font-mono">{this.state.error.message}</p>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
 }
 
 export default function App() {
