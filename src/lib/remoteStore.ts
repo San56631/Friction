@@ -101,6 +101,13 @@ export const confirmIssue = (issueId, userId) => supabase.from('confirmations').
 export const flagIssue = (issueId, userId, reason, details) =>
   supabase.from('flags').insert({ issue_id: issueId, flagged_by: userId, reason, details });
 export const updateIssue = (issueId, patch) => supabase.from('issues').update(patch).eq('id', issueId);
+export async function deleteOwnIssue(issueId) {
+  const { data, error } = await supabase.from('issues').delete().eq('id', issueId).select('id');
+  if (!error && (!data || data.length === 0)) {
+    return { error: { message: 'Only your own pending, clarification, or published reports can be deleted.' } };
+  }
+  return { error };
+}
 export const addNote = (issueId, authorId, authorName, text) =>
   supabase.from('admin_notes').insert({ issue_id: issueId, author_id: authorId, author_name: authorName, text });
 export const notifyUser = (userId, issueId, title, message, type) =>
